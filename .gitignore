@@ -1,0 +1,25 @@
+# Dependencies
+node_modules
+.pnp
+.pnp.js
+
+# Build
+dist
+dist-ssr
+
+# Environment / secrets (NEVER commit)
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Firebase local cache / logs
+.firebase
+firebase-debug.log*
+firestore-debug.log*
+
+# Editor / OS
+.DS_Store
+*.local
+.vscode/*
+!.vscode/extensions.json

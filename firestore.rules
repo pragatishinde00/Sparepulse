@@ -1,0 +1,1117 @@
+rules_version = '2';
+
+// ===============================================================
+// SparePulse v2 — Cloud Firestore Security Rules (Prototype)
+// ===============================================================
+// Key protections:
+//   - Default deny on all unmatched paths.
+//   - Role separation: peer B2B roles ('factory' | 'supplier') are
+//     locked immutable alongside orgId and verificationStatus.
+//   - PII separation: users/{uid} is owner-only; organisations/{orgId}
+//     holds non-PII directory data; organisationContacts/{orgId} is
+//     auth-gated (consider Cloud Function reveal gating in prod).
+//   - Validator Function Pattern on EVERY create and update rule
+//     with strict key allowlists, CEL types, enums, numeric bounds,
+//     and string/list/map size limits.
+//   - Audit integrity: confirmations are immutable; audit_logs are
+//     append-only; stock_imports are immutable except published -> undone.
+// Note: Dates accept Firestore timestamp or ISO 8601 strings (format
+// validated only; prefer Firestore timestamp/serverTimestamp in prod).
+//
+// ===============================================================
+// Assumed Data Model (SparePulse v2)
+// ===============================================================
+//
+// Collection: users/{uid}
+//   - uid: string (required, 1..128, == auth.uid, immutable)
+//   - email: string (required, valid email, 5..254)
+//   - displayName: string (required, 1..100)
+//   - businessName: string (required on create, optional/updatable on update, 1..120)
+//   - role: 'factory' | 'supplier' (required, immutable)
+//   - orgId: string (required, 1..128, immutable)
+//   - phone: string (required, 0..30)
+//   - themePreference: 'light' | 'dark' | 'high-contrast' (optional)
+//   - verificationStatus: 'pending' | 'verified' (required, 'pending' on create, immutable)
+//   - createdAt: timestamp | ISO string (required, immutable)
+//
+// Collection: organisations/{orgId}
+//   - id: string (required, == orgId, immutable)
+//   - name: string (required, 1..120)
+//   - role: 'factory' | 'supplier' (required, immutable)
+//   - orgType: 'factory' | 'dealer' | 'repair_shop' (required, matches role)
+//   - ownerUid: string (required, == auth.uid on create, immutable)
+//   - city: string (required, 1..100)
+//   - zone: string (required, 1..100)
+//   - address: string (required, 0..300)
+//   - structuredAddress: map (optional, keys only 'plotStreet' | 'area' | 'city' | 'pin' | 'gateNotes', all string 0..200)
+//   - lat: number (required, -90..90)
+//   - lng: number (required, -180..180)
+//   - gstin: string (required, 0..30)
+//   - verificationStatus: 'pending' | 'verified' (required, 'pending' on create, immutable)
+//   - rating: number (required, 0..5)
+//   - avgResponseMin: number (required, 0..10080)
+//   - availablePartCount: number (required, 0..1000000)
+//   - workingHours: string (optional, 0..160)
+//   - tagline: string (optional, 0..240)
+//   - notifications: map (optional, keys only 'inApp' | 'email' | 'whatsapp', all bool, size <= 3)
+//   - isDemo: bool (required, immutable)
+//   - createdAt: timestamp | ISO string (required, immutable)
+//   - updatedAt: timestamp | ISO string (required)
+//
+// Collection: organisationContacts/{orgId}
+//   - orgId: string (required, == orgId, immutable)
+//   - contactPerson: string (required, 1..100)
+//   - phone: string (required, 1..30)
+//   - email: string (required, valid email, 5..254)
+//   - whatsapp: string (optional, 0..30)
+//
+// Collection: inventory_items/{itemId}
+//   - id: string (required, == itemId, immutable)
+//   - orgId: string (required, == supplier orgId, immutable)
+//   - supplierName: string (required, 1..120)
+//   - orgType: 'dealer' | 'repair_shop' (required)
+//   - partName: string (required, 1..150)
+//   - partNumber: string (required, 1..80)
+//   - category: string (required, 1..60)
+//   - brand: string (required, 1..80)
+//   - quantity: number (required, 0..10000000)
+//   - unitPrice: number (required, 0..100000000)
+//   - reservedQty: number (required, 0..10000000)
+//   - condition: 'New' | 'Refurbished' | 'Unused Surplus' (required)
+//   - listingMode: 'sell' | 'borrow_replace' | 'both' (optional)
+//   - paused: bool (optional)
+//   - dimensions: string (optional, 0..80)
+//   - warranty: string (optional, 0..120)
+//   - qualityNotes: string (optional, 0..300)
+//   - hsnCode: string (optional, 0..24)
+//   - moq: number (optional, 1..100000)
+//   - tags: list of strings (optional, size <= 12; head/tail checked 1..40)
+//   - images: list of maps (optional, size <= 12; head/tail checked: { url: https:// or data:image/ string <= 500000, label: string 0..160, angle?: 'front' | 'side' | 'marking' | 'packaging', isPrimary?: bool })
+//   - status: 'available' | 'reserved' | 'unavailable' (required)
+//   - freshness: 'Recently Confirmed' | 'Confirmation Needed' | 'Reserved' | 'Unavailable' (required)
+//   - freshness_status: 'recently_confirmed' | 'confirmation_needed' | 'reserved' | 'unavailable' (optional)
+//   - importBatchId: string (optional, 1..128)
+//   - specs: map (required, size <= 30)
+//   - description: string (required, 0..1000)
+//   - zone: string (required, 1..100)
+//   - city: string (required, 1..100)
+//   - lat: number (required, -90..90)
+//   - lng: number (required, -180..180)
+//   - verified: bool (required, immutable; false unless org verified on create)
+//   - daysIdle: number (required, 0..36500)
+//   - archived: bool (required)
+//   - last_confirmed_at: timestamp | ISO string | null (required)
+//   - updated_at: timestamp | ISO string (required)
+//   - isDemo: bool (required, immutable)
+//
+// Collection: requests/{requestId}
+//   - id: string (required, == requestId, immutable)
+//   - factoryOrgId: string (required, == factory orgId, immutable)
+//   - factoryName: string (required, 1..120, immutable)
+//   - createdByUid: string (required, == auth.uid on create, immutable)
+//   - partName: string (required, 1..150)
+//   - partNumber: string (required, 0..80)
+//   - category: string (required, 1..60)
+//   - requiredSpecs: map (required, size <= 30)
+//   - quantity: number (required, > 0, <= 1000000)
+//   - urgency: 'Low' | 'Medium' | 'High' | 'Critical — Line Stopped' (required)
+//   - exchangeMode: 'buy_now' | 'borrow_replace' (required)
+//   - borrowReturnDate: timestamp | ISO string (optional)
+//   - borrowReturnStatus: 'pending_return' | 'returned' | 'overdue' | 'completed' (optional)
+//   - neededBy: timestamp | string (required, 1..80 if string)
+//   - locationLabel: string (required, 1..160)
+//   - deliveryAddress: map (optional, keys only 'plotStreet' | 'area' | 'city' | 'pin' | 'gateNotes', all string 0..200)
+//   - lat: number (required, -90..90)
+//   - lng: number (required, -180..180)
+//   - notes: string (required, 0..1000)
+//   - status: 'Open' | 'Supplier Notified' | 'Accepted' | 'Confirmed' | 'In Transit' | 'Delivered' | 'Completed' | 'Declined' | 'Rejected' | 'Expired' | 'Cancelled' | 'Escalated' (required)
+//   - notifiedSupplierOrgIds: list (required, size <= 50)
+//   - acceptedSupplierOrgId: string | null (required, 1..128 if string)
+//   - selectedInventoryId: string | null (required, 1..128 if string)
+//   - expiresAt: timestamp | ISO string (required)
+//   - confirmedAt: timestamp | ISO string | null (required)
+//   - isDemo: bool (required, immutable)
+//   - createdAt: timestamp | ISO string (required, immutable)
+//   - updatedAt: timestamp | ISO string (required)
+//
+// Collection: matches/{matchId}
+//   - id: string (required, == matchId, immutable)
+//   - requestId: string (required, 1..128, immutable)
+//   - inventoryItemId: string (required, 1..128, immutable)
+//   - factoryOrgId: string (required, 1..128, immutable)
+//   - supplierOrgId: string (required, 1..128, immutable)
+//   - supplierName: string (required, 1..120)
+//   - matchLabel: string (required, 1..60)
+//   - totalScore: number (required, 0..100)
+//   - status: 'pending' | 'notified' | 'accepted' | 'declined' | 'expired' (required)
+//   - createdAt: timestamp | ISO string (required, immutable)
+//   - updatedAt: timestamp | ISO string (required)
+//
+// Collection: confirmations/{confId} (immutable)
+//   - id: string (required, == confId)
+//   - requestId: string (required, 1..128)
+//   - matchId: string | null (required, 1..128 if string)
+//   - supplierOrgId: string (required, == supplier orgId)
+//   - supplierName: string (required, 1..120)
+//   - responderUid: string (required, == auth.uid)
+//   - inventoryItemId: string | null (required, 1..128 if string)
+//   - decision: 'accepted_pickup' | 'sell_now' | 'declined' (required)
+//   - confirmedQty: number (required, 0..10000000)
+//   - quotedPrice: number | null (required, 0..100000000 if number)
+//   - condition: 'New' | 'Refurbished' | 'Unused Surplus' (or 0..40 string if declined)
+//   - etaMin: number | null (required, 0..10080 if number)
+//   - note: string (required, 0..1000)
+//   - createdAt: timestamp | ISO string (required)
+//
+// Collection: audit_logs/{logId} (append-only)
+//   - id: string (required, == logId)
+//   - orgId: string (required, == actor orgId)
+//   - actorUid: string (required, == auth.uid)
+//   - actorName: string (required, 1..120)
+//   - actorRole: 'factory' | 'supplier' (required, == actor role)
+//   - action: string (required, 1..100)
+//   - entityType: string (required, 1..60)
+//   - entityId: string (required, 1..128)
+//   - summary: string (required, 1..500)
+//   - createdAt: timestamp | ISO string (required)
+//
+// Collection: stock_imports/{importId} (published -> undone only; no delete)
+//   - id: string (required, == importId, immutable)
+//   - orgId: string (required, == supplier orgId, immutable)
+//   - filename: string (required, 1..200)
+//   - sourceType: 'csv' | 'xlsx' | 'ocr' (required)
+//   - reviewerUid: string (required, == auth.uid on create, immutable)
+//   - reviewerName: string (required, 1..120)
+//   - totalRows: number (required, 0..1000000)
+//   - createdCount: number (required, 0..1000000)
+//   - mergedCount: number (required, 0..1000000)
+//   - replacedCount: number (required, 0..1000000)
+//   - skippedCount: number (required, 0..1000000)
+//   - excludedCount: number (required, 0..1000000)
+//   - affectedItemIds: list (required, size <= 500)
+//   - status: 'published' | 'undone' (required; 'published' on create, only 'published' -> 'undone' on update)
+//   - createdAt: timestamp | ISO string (required, immutable)
+//   - undoneAt: timestamp | ISO string | null (required; null on create, non-null on undo)
+//
+// Collection: wishlists/{wishId} (no update)
+//   - id: string (required, == wishId, 1..128)
+//   - orgId: string (required, == factory orgId, 1..128)
+//   - userUid: string (required, == auth.uid, 1..128)
+//   - inventoryItemId: string (required, 1..128)
+//   - createdAt: timestamp | ISO string (required)
+//
+// Collection: notifications/{notifId} (update: read flag only; no delete)
+//   - id: string (required, == notifId, 1..128, immutable)
+//   - orgId: string (required, 1..128, immutable)
+//   - recipientRole: 'factory' | 'supplier' (required, immutable)
+//   - title: string (required, 1..120, immutable)
+//   - message: string (required, 1..400, immutable)
+//   - linkTo: string (required, 1..160, immutable)
+//   - read: bool (required; false on create)
+//   - severity: 'info' | 'success' | 'urgent' (required, immutable)
+//   - createdAt: timestamp | ISO string (required, immutable)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidNullableString(val, minLen, maxLen) {
+      return val == null || isValidString(val, minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 5 &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
+    }
+
+    function isValidDateOrTimestamp(val) {
+      return (val is timestamp) || isValidDateString(val);
+    }
+
+    function isValidNullableDateOrTimestamp(val) {
+      return val == null || isValidDateOrTimestamp(val);
+    }
+
+    function isValidNeededBy(val) {
+      return (val is timestamp) || isValidString(val, 1, 80);
+    }
+
+    function isValidNonNegativeNumber(val, maxVal) {
+      return val is number && val >= 0 && val <= maxVal;
+    }
+
+    function isValidPositiveNumber(val, maxVal) {
+      return val is number && val > 0 && val <= maxVal;
+    }
+
+    function isValidLat(val) {
+      return val is number && val >= -90 && val <= 90;
+    }
+
+    function isValidLng(val) {
+      return val is number && val >= -180 && val <= 180;
+    }
+
+    // Checks list type, size cap, and head/tail string bounds (CEL has no loops).
+    function isValidOrgIdList(list, maxSize) {
+      return list is list &&
+        list.size() <= maxSize &&
+        (list.size() == 0 || (
+          isValidString(list[0], 1, 128) &&
+          isValidString(list[list.size() - 1], 1, 128)
+        ));
+    }
+
+    // Checks tag list type, size cap, and head/tail string bounds (CEL has no loops).
+    function isValidTagList(list, maxSize) {
+      return list is list &&
+        list.size() <= maxSize &&
+        (list.size() == 0 || (
+          isValidString(list[0], 1, 40) &&
+          isValidString(list[list.size() - 1], 1, 40)
+        ));
+    }
+
+    // ===============================================================
+    // Domain Enum & Transition Helpers
+    // ===============================================================
+
+    function isValidRole(role) {
+      return role in ['factory', 'supplier'];
+    }
+
+    function isValidVerificationStatus(status) {
+      return status in ['pending', 'verified'];
+    }
+
+    function isValidOrgType(orgType) {
+      return orgType in ['factory', 'dealer', 'repair_shop'];
+    }
+
+    function isValidThemePreference(theme) {
+      return theme in ['light', 'dark', 'high-contrast'];
+    }
+
+    function isValidListingMode(mode) {
+      return mode in ['sell', 'borrow_replace', 'both'];
+    }
+
+    function isValidImageAngle(angle) {
+      return angle in ['front', 'side', 'marking', 'packaging'];
+    }
+
+    function isValidPartImageUrl(url) {
+      return url is string &&
+        url.size() >= 9 &&
+        url.size() <= 500000 &&
+        (url[0:8] == 'https://' ||
+         (url.size() >= 11 && url[0:11] == 'data:image/'));
+    }
+
+    function isValidPartImage(img) {
+      return img is map &&
+        img.keys().hasAll(['url', 'label']) &&
+        img.keys().hasOnly(['url', 'label', 'angle', 'isPrimary']) &&
+        img.size() <= 4 &&
+        isValidPartImageUrl(img.url) &&
+        isValidString(img.label, 0, 160) &&
+        (!('angle' in img) || isValidImageAngle(img.angle)) &&
+        (!('isPrimary' in img) || img.isPrimary is bool);
+    }
+
+    // Checks list type, size cap, and head/tail map entries (CEL has no loops).
+    function isValidPartImageList(list, maxSize) {
+      return list is list &&
+        list.size() <= maxSize &&
+        (list.size() == 0 || (
+          isValidPartImage(list[0]) &&
+          isValidPartImage(list[list.size() - 1])
+        ));
+    }
+
+    function isValidStructuredAddress(addr) {
+      return addr is map &&
+        addr.keys().hasOnly(['plotStreet', 'area', 'city', 'pin', 'gateNotes']) &&
+        addr.size() <= 5 &&
+        isValidOptionalString(addr, 'plotStreet', 0, 200) &&
+        isValidOptionalString(addr, 'area', 0, 200) &&
+        isValidOptionalString(addr, 'city', 0, 200) &&
+        isValidOptionalString(addr, 'pin', 0, 200) &&
+        isValidOptionalString(addr, 'gateNotes', 0, 200);
+    }
+
+    function isValidCondition(condition) {
+      return condition in ['New', 'Refurbished', 'Unused Surplus'];
+    }
+
+    function isValidStockStatus(status) {
+      return status in ['available', 'reserved', 'unavailable'];
+    }
+
+    function isValidFreshness(freshness) {
+      return freshness in [
+        'Recently Confirmed',
+        'Confirmation Needed',
+        'Reserved',
+        'Unavailable'
+      ];
+    }
+
+    function isValidFreshnessStatus(status) {
+      return status in [
+        'recently_confirmed',
+        'confirmation_needed',
+        'reserved',
+        'unavailable'
+      ];
+    }
+
+    function isValidImportSourceType(sourceType) {
+      return sourceType in ['csv', 'xlsx', 'ocr'];
+    }
+
+    function isValidImportStatus(status) {
+      return status in ['published', 'undone'];
+    }
+
+    function isValidUrgency(urgency) {
+      return urgency in ['Low', 'Medium', 'High', 'Critical — Line Stopped'];
+    }
+
+    function isValidExchangeMode(mode) {
+      return mode in ['buy_now', 'borrow_replace'];
+    }
+
+    function isValidBorrowReturnStatus(status) {
+      return status in ['pending_return', 'returned', 'overdue', 'completed'];
+    }
+
+    function isValidRequestStatus(status) {
+      return status in [
+        'Open',
+        'Supplier Notified',
+        'Accepted',
+        'Confirmed',
+        'In Transit',
+        'Delivered',
+        'Completed',
+        'Declined',
+        'Rejected',
+        'Expired',
+        'Cancelled',
+        'Escalated'
+      ];
+    }
+
+    function isValidNotificationSeverity(severity) {
+      return severity in ['info', 'success', 'urgent'];
+    }
+
+    function isValidMatchStatus(status) {
+      return status in ['pending', 'notified', 'accepted', 'declined', 'expired'];
+    }
+
+    function isValidConfirmationDecision(decision) {
+      return decision in ['accepted_pickup', 'sell_now', 'declined'];
+    }
+
+    function isValidFactoryRequestTransition(oldStatus, newStatus) {
+      return newStatus == oldStatus ||
+        (oldStatus == 'Open' && newStatus in [
+          'Supplier Notified', 'Escalated', 'Accepted', 'Confirmed',
+          'Declined', 'Rejected', 'Expired', 'Cancelled'
+        ]) ||
+        (oldStatus == 'Supplier Notified' && newStatus in [
+          'Accepted', 'Confirmed', 'Declined', 'Rejected', 'Expired',
+          'Cancelled', 'Escalated'
+        ]) ||
+        (oldStatus == 'Escalated' && newStatus in [
+          'Supplier Notified', 'Accepted', 'Confirmed', 'Declined',
+          'Rejected', 'Expired', 'Cancelled'
+        ]) ||
+        (oldStatus == 'Accepted' && newStatus in [
+          'Confirmed', 'In Transit', 'Delivered', 'Completed', 'Declined', 'Cancelled'
+        ]) ||
+        (oldStatus == 'Confirmed' && newStatus in [
+          'In Transit', 'Delivered', 'Completed', 'Cancelled'
+        ]) ||
+        (oldStatus == 'In Transit' && newStatus in ['Delivered', 'Completed']) ||
+        (oldStatus == 'Delivered' && newStatus == 'Completed');
+    }
+
+    function isValidMatchTransition(oldStatus, newStatus) {
+      return newStatus == oldStatus ||
+        (oldStatus == 'pending' && newStatus in ['notified', 'accepted', 'declined', 'expired']) ||
+        (oldStatus == 'notified' && newStatus in ['accepted', 'declined', 'expired']);
+    }
+
+    // ===============================================================
+    // Role & Organisation Authority Helpers
+    // ===============================================================
+
+    function hasUserDoc() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function userRole() {
+      return getUserData().role;
+    }
+
+    function userOrgId() {
+      return getUserData().orgId;
+    }
+
+    function isFactoryUser() {
+      return hasUserDoc() && userRole() == 'factory';
+    }
+
+    function isSupplierUser() {
+      return hasUserDoc() && userRole() == 'supplier';
+    }
+
+    function userMatchesOrgAfter(expectedRole, orgId) {
+      return isAuthenticated() &&
+        existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == expectedRole &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.orgId == orgId;
+    }
+
+    function isOrgOwner(orgId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/organisations/$(orgId)) &&
+        get(/databases/$(database)/documents/organisations/$(orgId)).data.ownerUid == request.auth.uid;
+    }
+
+    // Supports atomic signup writeBatch creating org + contact together.
+    function isOrgOwnerAfter(orgId) {
+      return isAuthenticated() &&
+        existsAfter(/databases/$(database)/documents/organisations/$(orgId)) &&
+        getAfter(/databases/$(database)/documents/organisations/$(orgId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isOrgVerified(orgId) {
+      return exists(/databases/$(database)/documents/organisations/$(orgId)) &&
+        get(/databases/$(database)/documents/organisations/$(orgId)).data.verificationStatus == 'verified';
+    }
+
+    function isFactoryOwnerOfRequest(requestId) {
+      return exists(/databases/$(database)/documents/requests/$(requestId)) &&
+        get(/databases/$(database)/documents/requests/$(requestId)).data.factoryOrgId == userOrgId();
+    }
+
+    // Supports atomic batch creating request + matches together.
+    function isFactoryOwnerOfRequestAfter(requestId) {
+      return existsAfter(/databases/$(database)/documents/requests/$(requestId)) &&
+        getAfter(/databases/$(database)/documents/requests/$(requestId)).data.factoryOrgId == userOrgId();
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      let requiredFields = [
+        'uid', 'email', 'displayName', 'role', 'orgId',
+        'phone', 'verificationStatus', 'createdAt'
+      ];
+      let allowedFields = [
+        'uid', 'email', 'displayName', 'businessName', 'role', 'orgId',
+        'phone', 'themePreference', 'verificationStatus', 'createdAt'
+      ];
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        isValidString(data.uid, 1, 128) &&
+        isValidEmail(data.email) &&
+        isValidString(data.displayName, 1, 100) &&
+        isValidOptionalString(data, 'businessName', 1, 120) &&
+        isValidRole(data.role) &&
+        isValidString(data.orgId, 1, 128) &&
+        isValidString(data.phone, 0, 30) &&
+        (!('themePreference' in data) || isValidThemePreference(data.themePreference)) &&
+        isValidVerificationStatus(data.verificationStatus) &&
+        isValidDateOrTimestamp(data.createdAt);
+    }
+
+    function isValidNotifications(n) {
+      return n is map &&
+        n.keys().hasOnly(['inApp', 'email', 'whatsapp']) &&
+        n.size() <= 3 &&
+        (!('inApp' in n) || n.inApp is bool) &&
+        (!('email' in n) || n.email is bool) &&
+        (!('whatsapp' in n) || n.whatsapp is bool);
+    }
+
+    function isValidOrganisation(data, orgId) {
+      let requiredFields = [
+        'id', 'name', 'role', 'orgType', 'ownerUid', 'city', 'zone', 'address',
+        'lat', 'lng', 'gstin', 'verificationStatus', 'rating', 'avgResponseMin',
+        'availablePartCount', 'isDemo', 'createdAt', 'updatedAt'
+      ];
+      let allowedFields = [
+        'id', 'name', 'role', 'orgType', 'ownerUid', 'city', 'zone', 'address',
+        'structuredAddress', 'lat', 'lng', 'gstin', 'verificationStatus',
+        'rating', 'avgResponseMin', 'availablePartCount', 'workingHours',
+        'tagline', 'notifications', 'isDemo', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        data.id == orgId &&
+        isValidString(data.id, 1, 128) &&
+        isValidString(data.name, 1, 120) &&
+        isValidRole(data.role) &&
+        isValidOrgType(data.orgType) &&
+        ((data.role == 'factory' && data.orgType == 'factory') ||
+         (data.role == 'supplier' && data.orgType in ['dealer', 'repair_shop'])) &&
+        isValidString(data.ownerUid, 1, 128) &&
+        isValidString(data.city, 1, 100) &&
+        isValidString(data.zone, 1, 100) &&
+        isValidString(data.address, 0, 300) &&
+        (!('structuredAddress' in data) || isValidStructuredAddress(data.structuredAddress)) &&
+        isValidLat(data.lat) &&
+        isValidLng(data.lng) &&
+        isValidString(data.gstin, 0, 30) &&
+        isValidVerificationStatus(data.verificationStatus) &&
+        isValidNonNegativeNumber(data.rating, 5) &&
+        isValidNonNegativeNumber(data.avgResponseMin, 10080) &&
+        isValidNonNegativeNumber(data.availablePartCount, 1000000) &&
+        isValidOptionalString(data, 'workingHours', 0, 160) &&
+        isValidOptionalString(data, 'tagline', 0, 240) &&
+        (!('notifications' in data) || isValidNotifications(data.notifications)) &&
+        data.isDemo is bool &&
+        isValidDateOrTimestamp(data.createdAt) &&
+        isValidDateOrTimestamp(data.updatedAt);
+    }
+
+    function isValidOrganisationContact(data, orgId) {
+      let requiredFields = ['orgId', 'contactPerson', 'phone', 'email'];
+      let allowedFields = ['orgId', 'contactPerson', 'phone', 'email', 'whatsapp'];
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        data.orgId == orgId &&
+        isValidString(data.orgId, 1, 128) &&
+        isValidString(data.contactPerson, 1, 100) &&
+        isValidString(data.phone, 1, 30) &&
+        isValidEmail(data.email) &&
+        isValidOptionalString(data, 'whatsapp', 0, 30);
+    }
+
+    function isValidInventoryItem(data, itemId) {
+      let requiredFields = [
+        'id', 'orgId', 'supplierName', 'orgType', 'partName', 'partNumber',
+        'category', 'brand', 'quantity', 'unitPrice', 'reservedQty',
+        'condition', 'status', 'freshness', 'specs', 'description',
+        'zone', 'city', 'lat', 'lng', 'verified', 'daysIdle', 'archived',
+        'last_confirmed_at', 'updated_at', 'isDemo'
+      ];
+      let allowedFields = [
+        'id', 'orgId', 'supplierName', 'orgType', 'partName', 'partNumber',
+        'category', 'brand', 'quantity', 'unitPrice', 'reservedQty',
+        'condition', 'listingMode', 'paused', 'dimensions', 'warranty',
+        'qualityNotes', 'hsnCode', 'moq', 'tags', 'images', 'status',
+        'freshness', 'freshness_status', 'importBatchId', 'specs',
+        'description', 'zone', 'city', 'lat', 'lng', 'verified', 'daysIdle',
+        'archived', 'last_confirmed_at', 'updated_at', 'isDemo'
+      ];
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        data.id == itemId &&
+        isValidString(data.id, 1, 128) &&
+        isValidString(data.orgId, 1, 128) &&
+        isValidString(data.supplierName, 1, 120) &&
+        data.orgType in ['dealer', 'repair_shop'] &&
+        isValidString(data.partName, 1, 150) &&
+        isValidString(data.partNumber, 1, 80) &&
+        isValidString(data.category, 1, 60) &&
+        isValidString(data.brand, 1, 80) &&
+        isValidNonNegativeNumber(data.quantity, 10000000) &&
+        isValidNonNegativeNumber(data.unitPrice, 100000000) &&
+        isValidNonNegativeNumber(data.reservedQty, 10000000) &&
+        isValidCondition(data.condition) &&
+        (!('listingMode' in data) || isValidListingMode(data.listingMode)) &&
+        (!('paused' in data) || data.paused is bool) &&
+        isValidOptionalString(data, 'dimensions', 0, 80) &&
+        isValidOptionalString(data, 'warranty', 0, 120) &&
+        isValidOptionalString(data, 'qualityNotes', 0, 300) &&
+        isValidOptionalString(data, 'hsnCode', 0, 24) &&
+        (!('moq' in data) || (data.moq is number && data.moq >= 1 && data.moq <= 100000)) &&
+        (!('tags' in data) || isValidTagList(data.tags, 12)) &&
+        (!('images' in data) || isValidPartImageList(data.images, 12)) &&
+        isValidStockStatus(data.status) &&
+        isValidFreshness(data.freshness) &&
+        (!('freshness_status' in data) || isValidFreshnessStatus(data.freshness_status)) &&
+        isValidOptionalString(data, 'importBatchId', 1, 128) &&
+        data.specs is map &&
+        data.specs.size() <= 30 &&
+        isValidString(data.description, 0, 1000) &&
+        isValidString(data.zone, 1, 100) &&
+        isValidString(data.city, 1, 100) &&
+        isValidLat(data.lat) &&
+        isValidLng(data.lng) &&
+        data.verified is bool &&
+        isValidNonNegativeNumber(data.daysIdle, 36500) &&
+        data.archived is bool &&
+        isValidNullableDateOrTimestamp(data.last_confirmed_at) &&
+        isValidDateOrTimestamp(data.updated_at) &&
+        data.isDemo is bool;
+    }
+
+    function isValidRequest(data, requestId) {
+      let requiredFields = [
+        'id', 'factoryOrgId', 'factoryName', 'createdByUid', 'partName',
+        'partNumber', 'category', 'requiredSpecs', 'quantity', 'urgency',
+        'exchangeMode', 'neededBy', 'locationLabel', 'lat', 'lng', 'notes',
+        'status', 'notifiedSupplierOrgIds', 'acceptedSupplierOrgId',
+        'selectedInventoryId', 'expiresAt', 'confirmedAt', 'isDemo',
+        'createdAt', 'updatedAt'
+      ];
+      let allowedFields = [
+        'id', 'factoryOrgId', 'factoryName', 'createdByUid', 'partName',
+        'partNumber', 'category', 'requiredSpecs', 'quantity', 'urgency',
+        'exchangeMode', 'borrowReturnDate', 'borrowReturnStatus', 'neededBy',
+        'locationLabel', 'deliveryAddress', 'lat', 'lng', 'notes', 'status',
+        'notifiedSupplierOrgIds', 'acceptedSupplierOrgId',
+        'selectedInventoryId', 'expiresAt', 'confirmedAt', 'isDemo',
+        'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        data.id == requestId &&
+        isValidString(data.id, 1, 128) &&
+        isValidString(data.factoryOrgId, 1, 128) &&
+        isValidString(data.factoryName, 1, 120) &&
+        isValidString(data.createdByUid, 1, 128) &&
+        isValidString(data.partName, 1, 150) &&
+        isValidString(data.partNumber, 0, 80) &&
+        isValidString(data.category, 1, 60) &&
+        data.requiredSpecs is map &&
+        data.requiredSpecs.size() <= 30 &&
+        isValidPositiveNumber(data.quantity, 1000000) &&
+        isValidUrgency(data.urgency) &&
+        isValidExchangeMode(data.exchangeMode) &&
+        (!('borrowReturnDate' in data) || isValidDateOrTimestamp(data.borrowReturnDate)) &&
+        (!('borrowReturnStatus' in data) || isValidBorrowReturnStatus(data.borrowReturnStatus)) &&
+        isValidNeededBy(data.neededBy) &&
+        isValidString(data.locationLabel, 1, 160) &&
+        (!('deliveryAddress' in data) || isValidStructuredAddress(data.deliveryAddress)) &&
+        isValidLat(data.lat) &&
+        isValidLng(data.lng) &&
+        isValidString(data.notes, 0, 1000) &&
+        isValidRequestStatus(data.status) &&
+        isValidOrgIdList(data.notifiedSupplierOrgIds, 50) &&
+        isValidNullableString(data.acceptedSupplierOrgId, 1, 128) &&
+        isValidNullableString(data.selectedInventoryId, 1, 128) &&
+        isValidDateOrTimestamp(data.expiresAt) &&
+        isValidNullableDateOrTimestamp(data.confirmedAt) &&
+        data.isDemo is bool &&
+        isValidDateOrTimestamp(data.createdAt) &&
+        isValidDateOrTimestamp(data.updatedAt);
+    }
+
+    function isValidMatch(data, matchId) {
+      let fields = [
+        'id', 'requestId', 'inventoryItemId', 'factoryOrgId', 'supplierOrgId',
+        'supplierName', 'matchLabel', 'totalScore', 'status', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == matchId &&
+        isValidString(data.id, 1, 128) &&
+        isValidString(data.requestId, 1, 128) &&
+        isValidString(data.inventoryItemId, 1, 128) &&
+        isValidString(data.factoryOrgId, 1, 128) &&
+        isValidString(data.supplierOrgId, 1, 128) &&
+        isValidString(data.supplierName, 1, 120) &&
+        isValidString(data.matchLabel, 1, 60) &&
+        isValidNonNegativeNumber(data.totalScore, 100) &&
+        isValidMatchStatus(data.status) &&
+        isValidDateOrTimestamp(data.createdAt) &&
+        isValidDateOrTimestamp(data.updatedAt);
+    }
+
+    function isValidConfirmation(data, confId) {
+      let fields = [
+        'id', 'requestId', 'matchId', 'supplierOrgId', 'supplierName',
+        'responderUid', 'inventoryItemId', 'decision', 'confirmedQty',
+        'quotedPrice', 'condition', 'etaMin', 'note', 'createdAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == confId &&
+        isValidString(data.id, 1, 128) &&
+        isValidString(data.requestId, 1, 128) &&
+        isValidNullableString(data.matchId, 1, 128) &&
+        isValidString(data.supplierOrgId, 1, 128) &&
+        isValidString(data.supplierName, 1, 120) &&
+        isValidString(data.responderUid, 1, 128) &&
+        isValidNullableString(data.inventoryItemId, 1, 128) &&
+        isValidConfirmationDecision(data.decision) &&
+        isValidNonNegativeNumber(data.confirmedQty, 10000000) &&
+        (data.quotedPrice == null || isValidNonNegativeNumber(data.quotedPrice, 100000000)) &&
+        (isValidCondition(data.condition) ||
+         (data.decision == 'declined' && isValidString(data.condition, 0, 40))) &&
+        (data.etaMin == null || isValidNonNegativeNumber(data.etaMin, 10080)) &&
+        isValidString(data.note, 0, 1000) &&
+        isValidDateOrTimestamp(data.createdAt);
+    }
+
+    function isValidAuditLog(data, logId) {
+      let fields = [
+        'id', 'orgId', 'actorUid', 'actorName', 'actorRole',
+        'action', 'entityType', 'entityId', 'summary', 'createdAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == logId &&
+        isValidString(data.id, 1, 128) &&
+        isValidString(data.orgId, 1, 128) &&
+        isValidString(data.actorUid, 1, 128) &&
+        isValidString(data.actorName, 1, 120) &&
+        isValidRole(data.actorRole) &&
+        isValidString(data.action, 1, 100) &&
+        isValidString(data.entityType, 1, 60) &&
+        isValidString(data.entityId, 1, 128) &&
+        isValidString(data.summary, 1, 500) &&
+        isValidDateOrTimestamp(data.createdAt);
+    }
+
+    function isValidStockImport(data, importId) {
+      let fields = [
+        'id', 'orgId', 'filename', 'sourceType', 'reviewerUid', 'reviewerName',
+        'totalRows', 'createdCount', 'mergedCount', 'replacedCount',
+        'skippedCount', 'excludedCount', 'affectedItemIds', 'status',
+        'createdAt', 'undoneAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == importId &&
+        isValidString(data.id, 1, 128) &&
+        isValidString(data.orgId, 1, 128) &&
+        isValidString(data.filename, 1, 200) &&
+        isValidImportSourceType(data.sourceType) &&
+        isValidString(data.reviewerUid, 1, 128) &&
+        isValidString(data.reviewerName, 1, 120) &&
+        isValidNonNegativeNumber(data.totalRows, 1000000) &&
+        isValidNonNegativeNumber(data.createdCount, 1000000) &&
+        isValidNonNegativeNumber(data.mergedCount, 1000000) &&
+        isValidNonNegativeNumber(data.replacedCount, 1000000) &&
+        isValidNonNegativeNumber(data.skippedCount, 1000000) &&
+        isValidNonNegativeNumber(data.excludedCount, 1000000) &&
+        isValidOrgIdList(data.affectedItemIds, 500) &&
+        isValidImportStatus(data.status) &&
+        isValidDateOrTimestamp(data.createdAt) &&
+        isValidNullableDateOrTimestamp(data.undoneAt);
+    }
+
+    function isValidWishlist(data, wishId) {
+      let fields = ['id', 'orgId', 'userUid', 'inventoryItemId', 'createdAt'];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == wishId &&
+        isValidString(data.id, 1, 128) &&
+        isValidString(data.orgId, 1, 128) &&
+        isValidString(data.userUid, 1, 128) &&
+        isValidString(data.inventoryItemId, 1, 128) &&
+        isValidDateOrTimestamp(data.createdAt);
+    }
+
+    function isValidNotificationRecord(data, notifId) {
+      let fields = [
+        'id', 'orgId', 'recipientRole', 'title', 'message',
+        'linkTo', 'read', 'severity', 'createdAt'
+      ];
+      return hasRequiredFields(fields) &&
+        hasOnlyAllowedFields(fields) &&
+        data.id == notifId &&
+        isValidString(data.id, 1, 128) &&
+        isValidString(data.orgId, 1, 128) &&
+        isValidRole(data.recipientRole) &&
+        isValidString(data.title, 1, 120) &&
+        isValidString(data.message, 1, 400) &&
+        isValidString(data.linkTo, 1, 160) &&
+        data.read is bool &&
+        isValidNotificationSeverity(data.severity) &&
+        isValidDateOrTimestamp(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. users/{uid} — Owner-only read/create/update; immutable authority fields; no delete.
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) &&
+        isValidUser(request.resource.data) &&
+        'businessName' in request.resource.data &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.verificationStatus == 'pending' &&
+        uidUnchanged();
+      allow update: if isOwner(uid) &&
+        isValidUser(request.resource.data) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['uid', 'role', 'orgId', 'verificationStatus', 'createdAt']);
+      allow delete: if false;
+    }
+
+    // 2. organisations/{orgId} — Non-PII directory; atomic signup batch via getAfter(); no delete.
+    match /organisations/{orgId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        isValidOrganisation(request.resource.data, orgId) &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.verificationStatus == 'pending' &&
+        userMatchesOrgAfter(request.resource.data.role, orgId);
+      allow update: if isAuthenticated() &&
+        isValidOrganisation(request.resource.data, orgId) &&
+        resource.data.ownerUid == request.auth.uid &&
+        areImmutableFieldsUnchanged(['id', 'ownerUid', 'role', 'verificationStatus', 'isDemo', 'createdAt']);
+      allow delete: if false;
+    }
+
+    // 3. organisationContacts/{orgId} — Auth-gated read; org-owner write; atomic signup via getAfter().
+    match /organisationContacts/{orgId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        isValidOrganisationContact(request.resource.data, orgId) &&
+        isOrgOwnerAfter(orgId);
+      allow update: if isAuthenticated() &&
+        isValidOrganisationContact(request.resource.data, orgId) &&
+        isOrgOwner(orgId) &&
+        areImmutableFieldsUnchanged(['orgId']);
+      allow delete: if false;
+    }
+
+    // 4. inventory_items/{itemId} — Auth read; supplier-org-owner write/delete; verified locked.
+    match /inventory_items/{itemId} {
+      allow read: if isAuthenticated();
+      allow create: if isSupplierUser() &&
+        isValidInventoryItem(request.resource.data, itemId) &&
+        request.resource.data.orgId == userOrgId() &&
+        (request.resource.data.verified == false || isOrgVerified(userOrgId()));
+      allow update: if isSupplierUser() &&
+        isValidInventoryItem(request.resource.data, itemId) &&
+        resource.data.orgId == userOrgId() &&
+        request.resource.data.orgId == userOrgId() &&
+        areImmutableFieldsUnchanged(['id', 'orgId', 'verified', 'isDemo']);
+      allow delete: if isSupplierUser() &&
+        resource.data.orgId == userOrgId();
+    }
+
+    // 5. requests/{requestId} — Factory reads own org; suppliers read for live incoming alerts.
+    match /requests/{requestId} {
+      allow read: if (isFactoryUser() && resource.data.factoryOrgId == userOrgId()) ||
+        isSupplierUser();
+      allow create: if isFactoryUser() &&
+        isValidRequest(request.resource.data, requestId) &&
+        request.resource.data.factoryOrgId == userOrgId() &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.status in ['Open', 'Supplier Notified'] &&
+        request.resource.data.acceptedSupplierOrgId == null;
+      allow update: if isValidRequest(request.resource.data, requestId) &&
+        areImmutableFieldsUnchanged(['id', 'factoryOrgId', 'factoryName', 'createdByUid', 'isDemo', 'createdAt']) &&
+        (
+          (
+            isFactoryUser() &&
+            resource.data.factoryOrgId == userOrgId() &&
+            isValidFactoryRequestTransition(resource.data.status, request.resource.data.status) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'notes', 'status', 'notifiedSupplierOrgIds', 'acceptedSupplierOrgId',
+              'selectedInventoryId', 'borrowReturnDate', 'borrowReturnStatus',
+              'confirmedAt', 'updatedAt'
+            ])
+          ) ||
+          (
+            isSupplierUser() &&
+            resource.data.status in ['Open', 'Supplier Notified', 'Escalated'] &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'acceptedSupplierOrgId', 'borrowReturnDate',
+              'borrowReturnStatus', 'confirmedAt', 'updatedAt'
+            ]) &&
+            request.resource.data.status in ['Accepted', 'Declined'] &&
+            (request.resource.data.status != 'Accepted' ||
+             request.resource.data.acceptedSupplierOrgId == userOrgId()) &&
+            (request.resource.data.status != 'Declined' ||
+             request.resource.data.acceptedSupplierOrgId == resource.data.acceptedSupplierOrgId) &&
+            (!request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'borrowReturnDate', 'borrowReturnStatus'
+            ]) || (
+              request.resource.data.status == 'Accepted' &&
+              resource.data.exchangeMode == 'borrow_replace' &&
+              (!('borrowReturnStatus' in request.resource.data) ||
+               request.resource.data.borrowReturnStatus == 'pending_return')
+            ))
+          )
+        );
+      allow delete: if isFactoryUser() &&
+        resource.data.factoryOrgId == userOrgId() &&
+        resource.data.status == 'Open';
+    }
+
+    // 6. matches/{matchId} — Participating factory/supplier read & update; factory creates; no delete.
+    match /matches/{matchId} {
+      allow read: if hasUserDoc() &&
+        (userOrgId() == resource.data.factoryOrgId ||
+         userOrgId() == resource.data.supplierOrgId);
+      allow create: if isFactoryUser() &&
+        isValidMatch(request.resource.data, matchId) &&
+        request.resource.data.factoryOrgId == userOrgId() &&
+        request.resource.data.status in ['pending', 'notified'] &&
+        isFactoryOwnerOfRequestAfter(request.resource.data.requestId);
+      allow update: if hasUserDoc() &&
+        isValidMatch(request.resource.data, matchId) &&
+        areImmutableFieldsUnchanged([
+          'id', 'requestId', 'inventoryItemId', 'factoryOrgId', 'supplierOrgId', 'createdAt'
+        ]) &&
+        isValidMatchTransition(resource.data.status, request.resource.data.status) &&
+        (
+          (
+            userOrgId() == resource.data.factoryOrgId &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'supplierName', 'matchLabel', 'totalScore', 'updatedAt'
+            ])
+          ) ||
+          (
+            userOrgId() == resource.data.supplierOrgId &&
+            request.resource.data.status in ['accepted', 'declined'] &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 7. confirmations/{confId} — Immutable audit records; supplier creates; supplier or linked factory reads.
+    match /confirmations/{confId} {
+      allow read: if (isSupplierUser() && resource.data.supplierOrgId == userOrgId()) ||
+        (isFactoryUser() && isFactoryOwnerOfRequest(resource.data.requestId));
+      allow create: if isSupplierUser() &&
+        isValidConfirmation(request.resource.data, confId) &&
+        request.resource.data.supplierOrgId == userOrgId() &&
+        request.resource.data.responderUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId));
+      allow update, delete: if false;
+    }
+
+    // 8. audit_logs/{logId} — Append-only org logs; supports atomic signup batch via getAfter().
+    match /audit_logs/{logId} {
+      allow read: if hasUserDoc() && resource.data.orgId == userOrgId();
+      allow create: if isAuthenticated() &&
+        isValidAuditLog(request.resource.data, logId) &&
+        request.resource.data.actorUid == request.auth.uid &&
+        userMatchesOrgAfter(request.resource.data.actorRole, request.resource.data.orgId);
+      allow update, delete: if false;
+    }
+
+    // 9. stock_imports/{importId} — Org-readable import audit; supplier creates & marks undone only.
+    match /stock_imports/{importId} {
+      allow read: if hasUserDoc() && resource.data.orgId == userOrgId();
+      allow create: if isSupplierUser() &&
+        isValidStockImport(request.resource.data, importId) &&
+        request.resource.data.orgId == userOrgId() &&
+        request.resource.data.reviewerUid == request.auth.uid &&
+        request.resource.data.status == 'published' &&
+        request.resource.data.undoneAt == null;
+      allow update: if isSupplierUser() &&
+        isValidStockImport(request.resource.data, importId) &&
+        resource.data.orgId == userOrgId() &&
+        request.resource.data.orgId == userOrgId() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'undoneAt']) &&
+        resource.data.status == 'published' &&
+        request.resource.data.status == 'undone' &&
+        request.resource.data.undoneAt != null;
+      allow delete: if false;
+    }
+
+    // 10. wishlists/{wishId} — Factory org/owner-scoped wishlist; owner creates & deletes; no update.
+    match /wishlists/{wishId} {
+      allow read: if isFactoryUser() &&
+        (resource.data.orgId == userOrgId() || resource.data.userUid == request.auth.uid);
+      allow create: if isFactoryUser() &&
+        isValidWishlist(request.resource.data, wishId) &&
+        request.resource.data.orgId == userOrgId() &&
+        request.resource.data.userUid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isFactoryUser() &&
+        resource.data.userUid == request.auth.uid &&
+        resource.data.orgId == userOrgId();
+    }
+
+    // 11. notifications/{notifId} — Org-scoped alerts; auth create (cross-org alerts); read-flag update only; no delete.
+    match /notifications/{notifId} {
+      allow read: if hasUserDoc() && resource.data.orgId == userOrgId();
+      allow create: if isAuthenticated() &&
+        isValidNotificationRecord(request.resource.data, notifId) &&
+        request.resource.data.read == false;
+      allow update: if hasUserDoc() &&
+        isValidNotificationRecord(request.resource.data, notifId) &&
+        resource.data.orgId == userOrgId() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny Everything Else
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
